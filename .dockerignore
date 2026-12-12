@@ -1,0 +1,5 @@
+.git
+certs
+*.test
+coverage.out
+bin

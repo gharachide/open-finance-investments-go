@@ -1,0 +1,8 @@
+# Prometheus local com exemplars (rode com --enable-feature=exemplar-storage).
+global:
+  scrape_interval: 10s
+scrape_configs:
+  - job_name: ofci-go
+    # OpenMetrics primeiro: é o formato que carrega os exemplars (trace_id)
+    scrape_protocols: [OpenMetricsText1.0.0, PrometheusText0.0.4]
+    static_configs: [{ targets: ["ofci:8080"] }]

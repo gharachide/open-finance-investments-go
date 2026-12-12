@@ -1,0 +1,286 @@
+openapi: 3.0.3
+info:
+  title: OFCI · Investimentos (Open Finance) · Go
+  version: "1.0.0"
+  description: |
+    Implementação de referência, open source, de uma instituição receptora de dados do Open Finance Brasil
+    focada em investimentos. Protótipo: bancos, carteiras e dados de mercado são simulados.
+    Não é recomendação de investimento.
+
+    O usuário final é identificado pelo header `X-User-Cpf` (em produção viria do token OIDC da sessão do app).
+servers:
+  - url: /
+tags:
+  - name: Instituições
+  - name: Consentimentos
+  - name: Investimentos
+  - name: Operação
+components:
+  parameters:
+    UserCpf:
+      name: X-User-Cpf
+      in: header
+      required: true
+      schema: { type: string, pattern: "^[0-9]{11}$" }
+    ConsentId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  securitySchemes:
+    jobs:
+      type: http
+      scheme: bearer
+      description: OFCI_JOBS_TOKEN, usado pelo cron externo.
+  responses:
+    Problem:
+      description: Erro no formato RFC 9457 (Problem Details)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string, example: CONSENT_NOT_ACTIVE }
+        interactionId: { type: string }
+    Institution:
+      type: object
+      properties:
+        id: { type: string, example: banco-a }
+        name: { type: string, example: Banco A }
+        cnpj: { type: string }
+    Rejection:
+      type: object
+      properties:
+        reason: { type: string, example: CUSTOMER_MANUALLY_REJECTED }
+        rejectedBy: { type: string, enum: [USER, ASPSP, TPP] }
+    Consent:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        institutionId: { type: string }
+        transmitterConsentId: { type: string }
+        status: { type: string, enum: [AWAITING_AUTHORISATION, AUTHORISED, REJECTED] }
+        lastEvent: { type: string }
+        permissions: { type: array, items: { type: string } }
+        createdAt: { type: string, format: date-time }
+        statusUpdatedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        extensions: { type: integer }
+        rejection: { $ref: "#/components/schemas/Rejection" }
+    Transition:
+      type: object
+      properties:
+        sequence: { type: integer }
+        event: { type: string, enum: [REQUESTED, AUTHORISED, REJECTED_BY_USER, AUTHORISATION_EXPIRED, REVOKED_BY_USER, REVOKED_AT_TRANSMITTER, REJECTED_BY_TRANSMITTER, EXTENDED, EXPIRED] }
+        description: { type: string }
+        from: { type: string }
+        to: { type: string }
+        at: { type: string, format: date-time }
+        rejection: { $ref: "#/components/schemas/Rejection" }
+        expiresAt: { type: string, format: date-time }
+    CreateConsent:
+      type: object
+      required: [institutionId, dataGroups]
+      properties:
+        institutionId: { type: string, example: banco-a }
+        dataGroups:
+          type: array
+          items: { type: string, enum: [CADASTRO, CONTAS, CARTAO_DE_CREDITO, OPERACOES_DE_CREDITO, INVESTIMENTOS, CAMBIO] }
+        expirationDateTime: { type: string, format: date-time }
+    ConsentCreated:
+      type: object
+      properties:
+        consent: { $ref: "#/components/schemas/Consent" }
+        authorizationUrl: { type: string, description: "Tela de autorização do banco (PAR: contém só client_id e request_uri)" }
+    Slice:
+      type: object
+      properties:
+        key: { type: string }
+        label: { type: string }
+        amount: { type: number }
+        share: { type: number, description: "0 a 1, 4 casas" }
+    Position:
+      type: object
+      properties:
+        institutionId: { type: string }
+        investmentId: { type: string }
+        product: { type: string, enum: [RENDA_FIXA_BANCARIA, RENDA_FIXA_CREDITO, TESOURO_DIRETO, FUNDOS, RENDA_VARIAVEL] }
+        investmentType: { type: string, example: CDB }
+        name: { type: string }
+        issuer: { type: string }
+        issuerCnpj: { type: string }
+        rate: { type: string, example: "110% do CDI" }
+        purchaseDate: { type: string, format: date }
+        dueDate: { type: string, format: date }
+        invested: { type: number }
+        gross: { type: number }
+        net: { type: number }
+        taxes: { type: number }
+        grossReturn: { type: number }
+        annualizedReturn: { type: number }
+        fgcCovered: { type: boolean }
+        liquidity: { type: string }
+    Alert:
+      type: object
+      properties:
+        kind: { type: string, enum: [FGC_LIMIT_EXCEEDED, ISSUER_CONCENTRATION, MATURITY_SOON, POSITION_AT_LOSS] }
+        severity: { type: string, enum: [HIGH, MEDIUM, INFO] }
+        message: { type: string }
+        issuer: { type: string }
+        amount: { type: number }
+        positions: { type: array, items: { type: string } }
+    Source:
+      type: object
+      properties:
+        institutionId: { type: string }
+        consentId: { type: string, format: uuid }
+        products: { type: array, items: { type: string } }
+        status: { type: string, enum: [OK, UNAVAILABLE, CONSENT_ENDED] }
+        positions: { type: integer }
+        detail: { type: string }
+    Portfolio:
+      type: object
+      properties:
+        asOf: { type: string, format: date }
+        complete: { type: boolean, description: "false quando alguma instituição ficou de fora" }
+        totals:
+          type: object
+          properties:
+            invested: { type: number }
+            gross: { type: number }
+            net: { type: number }
+            taxes: { type: number }
+            grossReturn: { type: number }
+            netReturn: { type: number }
+        byProduct: { type: array, items: { $ref: "#/components/schemas/Slice" } }
+        byInstitution: { type: array, items: { $ref: "#/components/schemas/Slice" } }
+        byIssuer: { type: array, items: { $ref: "#/components/schemas/Slice" } }
+        positions: { type: array, items: { $ref: "#/components/schemas/Position" } }
+        alerts: { type: array, items: { $ref: "#/components/schemas/Alert" } }
+        sources: { type: array, items: { $ref: "#/components/schemas/Source" } }
+        rebalancing:
+          type: object
+          description: Simulação educativa. Não é recomendação de investimento.
+          properties:
+            profile: { type: string, enum: [CONSERVADOR, MODERADO, ARROJADO] }
+            moves:
+              type: array
+              items:
+                type: object
+                properties:
+                  product: { type: string }
+                  label: { type: string }
+                  currentShare: { type: number }
+                  targetShare: { type: number }
+                  amount: { type: number }
+            fgcAdjustments: { type: array, items: { $ref: "#/components/schemas/Alert" } }
+            disclaimer: { type: string }
+paths:
+  /api/v1/institutions:
+    get:
+      tags: [Instituições]
+      summary: Instituições descobertas no Diretório
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Institution" } } } } }
+  /api/v1/consents:
+    post:
+      tags: [Consentimentos]
+      summary: Cria o consentimento na transmissora e devolve a URL de autorização (PAR + PKCE)
+      parameters: [{ $ref: "#/components/parameters/UserCpf" }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/CreateConsent" } } } }
+      responses:
+        "201": { description: Criado, content: { application/json: { schema: { $ref: "#/components/schemas/ConsentCreated" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "502": { $ref: "#/components/responses/Problem" }
+    get:
+      tags: [Consentimentos]
+      summary: Consentimentos do usuário
+      parameters: [{ $ref: "#/components/parameters/UserCpf" }]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Consent" } } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/consents/callback:
+    get:
+      tags: [Consentimentos]
+      summary: Redirect do banco (code, state, iss) – troca o code e valida id_token e o vínculo do token ao certificado
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: iss, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+      responses:
+        "200": { description: Página de resultado, content: { text/html: {} } }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/consents/{id}:
+    parameters: [{ $ref: "#/components/parameters/UserCpf" }, { $ref: "#/components/parameters/ConsentId" }]
+    get:
+      tags: [Consentimentos]
+      summary: Detalhe (aplica expiração se venceu)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Consent" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [Consentimentos]
+      summary: Revoga na transmissora e apaga os tokens
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Consent" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/consents/{id}/history:
+    parameters: [{ $ref: "#/components/parameters/UserCpf" }, { $ref: "#/components/parameters/ConsentId" }]
+    get:
+      tags: [Consentimentos]
+      summary: Trilha de auditoria (transições da máquina de estados)
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Transition" } } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/consents/{id}/extends:
+    parameters: [{ $ref: "#/components/parameters/UserCpf" }, { $ref: "#/components/parameters/ConsentId" }]
+    post:
+      tags: [Consentimentos]
+      summary: Renova (POST /consents/{id}/extends na transmissora)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [expirationDateTime], properties: { expirationDateTime: { type: string, format: date-time } } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Consent" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+  /api/v1/investments/portfolio:
+    get:
+      tags: [Investimentos]
+      summary: Carteira consolidada em todas as instituições autorizadas
+      parameters:
+        - { $ref: "#/components/parameters/UserCpf" }
+        - { name: profile, in: query, schema: { type: string, enum: [CONSERVADOR, MODERADO, ARROJADO] } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Portfolio" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+  /internal/jobs/sync:
+    post:
+      tags: [Operação]
+      summary: Job de ciclo de vida (expira vencidos, detecta revogações no banco). Para cron externo.
+      security: [{ jobs: [] }]
+      responses:
+        "200":
+          description: OK
+          content: { application/json: { schema: { type: object, properties: { Checked: { type: integer }, Changed: { type: integer }, Failed: { type: integer } } } } }
+        "401": { $ref: "#/components/responses/Problem" }
+  /.well-known/jwks.json:
+    get: { tags: [Operação], summary: Chave pública do OFCI (private_key_jwt e request objects), responses: { "200": { description: JWKS } } }
+  /openapi.yaml:
+    get: { tags: [Operação], summary: Este contrato, responses: { "200": { description: OpenAPI 3.0, content: { application/yaml: {} } } } }
+  /healthz:
+    get: { tags: [Operação], summary: Liveness, responses: { "200": { description: UP } } }
+  /readyz:
+    get: { tags: [Operação], summary: Readiness (ping no Postgres), responses: { "200": { description: UP }, "503": { description: DOWN } } }
+  /metrics:
+    get: { tags: [Operação], summary: Métricas Prometheus (basic auth opcional), responses: { "200": { description: texto Prometheus } } }

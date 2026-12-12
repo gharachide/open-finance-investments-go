@@ -1,0 +1,31 @@
+// Grafana Alloy para enviar métricas COM exemplars ao Grafana Cloud.
+// O scrape "Metrics Endpoint" (sem agente) do Grafana Cloud não documenta suporte a exemplars; o caminho
+// documentado é um agente (Alloy ou Prometheus) com send_exemplars. Rode onde houver um processo sempre ligado.
+//   alloy run deploy/observability/alloy.alloy
+// Variáveis: OFCI_METRICS_URL (ex.: ofci-xxx.koyeb.app), OFCI_METRICS_USER/PASSWORD,
+//            GRAFANA_CLOUD_PROM_URL (…/api/prom/push), GRAFANA_CLOUD_PROM_USER, GRAFANA_CLOUD_API_KEY.
+
+prometheus.scrape "ofci" {
+  targets          = [{ "__address__" = sys.env("OFCI_METRICS_URL") }]
+  scheme           = "https"
+  metrics_path     = "/metrics"
+  scrape_interval  = "60s"
+  // OpenMetrics carrega os exemplars
+  scrape_protocols = ["OpenMetricsText1.0.0", "PrometheusText0.0.4"]
+  basic_auth {
+    username = sys.env("OFCI_METRICS_USER")
+    password = sys.env("OFCI_METRICS_PASSWORD")
+  }
+  forward_to = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url            = sys.env("GRAFANA_CLOUD_PROM_URL")
+    send_exemplars = true
+    basic_auth {
+      username = sys.env("GRAFANA_CLOUD_PROM_USER")
+      password = sys.env("GRAFANA_CLOUD_API_KEY")
+    }
+  }
+}

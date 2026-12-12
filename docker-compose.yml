@@ -1,0 +1,90 @@
+# Ambiente local completo: Postgres + OFCI (com o banco simulado embutido).
+#   docker compose up --build        → http://localhost:8080
+# Perfil "observability": Prometheus (com exemplars) + Tempo + Grafana com o dashboard, em http://localhost:3000.
+#   OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4318 docker compose --profile observability up --build
+#   Nos painéis de latência, os pontos (exemplars) abrem o trace da requisição no Tempo.
+# Perfil "split": o banco simulado em processo separado, como no projeto Kotlin (OFCI em :8082):
+#   docker compose --profile split up --build postgres mock-transmitter ofci-split
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_DB: ofci, POSTGRES_USER: ofci, POSTGRES_PASSWORD: ofci }
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ofci"]
+      interval: 2s
+      retries: 20
+
+  ofci:
+    build: .
+    depends_on: { postgres: { condition: service_healthy } }
+    ports: ["8080:8080"]
+    environment:
+      DATABASE_URL: postgres://ofci:ofci@postgres:5432/ofci?sslmode=disable
+      OFCI_PUBLIC_URL: http://localhost:8080
+      OFCI_SYNC_INTERVAL: 60s
+      OFCI_JOBS_TOKEN: dev-jobs-token
+      # Chave só de exemplo. Em qualquer ambiente real: openssl rand -base64 32, guardada num cofre.
+      OFCI_TOKEN_ENCRYPTION_KEY: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+      LOG_FORMAT: text
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+
+  # ---- perfil observability ----
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["observability"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--enable-feature=exemplar-storage"]
+    volumes: ["./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+  tempo:
+    image: grafana/tempo:2.8.1
+    profiles: ["observability"]
+    command: ["-config.file=/etc/tempo.yml"]
+    volumes: ["./deploy/observability/tempo.yml:/etc/tempo.yml:ro"]
+    ports: ["3200:3200"]
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    profiles: ["observability"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/ofci-investments-go.json
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/ofci-investments-go.json:/var/lib/grafana/dashboards/ofci-investments-go.json:ro
+    ports: ["3000:3000"]
+
+  # ---- perfil split: mock separado ----
+  mock-transmitter:
+    build: .
+    command: ["mock"]
+    profiles: ["split"]
+    ports: ["8081:8081", "8443:8443"]
+    environment:
+      PKI_DIR: /certs
+      MOCK_PUBLIC_URL: http://localhost:8081
+      MOCK_ISSUER_URL: http://mock-transmitter:8081
+      MOCK_MTLS_URL: https://mock-transmitter:8443
+      OFCI_JWKS_URI: http://ofci-split:8080/.well-known/jwks.json
+      OFCI_REDIRECT_URI: http://localhost:8082/api/v1/consents/callback
+    volumes: ["certs:/certs"]
+
+  ofci-split:
+    build: .
+    profiles: ["split"]
+    depends_on: { postgres: { condition: service_healthy }, mock-transmitter: { condition: service_started } }
+    ports: ["8082:8080"]
+    environment:
+      DATABASE_URL: postgres://ofci:ofci@postgres:5432/ofci?sslmode=disable
+      OFCI_PUBLIC_URL: http://localhost:8082
+      OFCI_MOCK: "off"
+      OFCI_DIRECTORY_URL: http://mock-transmitter:8081/directory
+      PKI_DIR: /certs
+      OFCI_TOKEN_ENCRYPTION_KEY: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+      LOG_FORMAT: text
+    volumes: ["certs:/certs"]
+
+volumes:
+  certs:

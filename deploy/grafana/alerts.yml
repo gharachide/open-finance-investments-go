@@ -1,0 +1,180 @@
+# Regras de alerta (formato Prometheus/Mimir) para o serviço Go. Mesmas regras de negócio do projeto Kotlin,
+# com os rótulos do client_golang (route em vez de uri, sem application) e regras novas para o lock distribuído
+# da renovação de tokens e os pools do pgx.
+#
+# Grafana Cloud: Alerting → Alert rules → Import (ou mimirtool rules load deploy/grafana/alerts.yml).
+# Local:          promtool check rules deploy/grafana/alerts.yml
+groups:
+  - name: ofci-consent
+    rules:
+      - alert: ConsentConversionLow
+        expr: |
+          (
+            sum(increase(ofci_consent_transitions_total{event="AUTHORISED"}[30m]))
+            /
+            sum(increase(ofci_consent_transitions_total{event="REQUESTED"}[30m]))
+          ) < 0.5
+          and sum(increase(ofci_consent_transitions_total{event="REQUESTED"}[30m])) >= 10
+        for: 10m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "Conversão do consentimento em {{ $value | humanizePercentage }}"
+          description: "Menos da metade dos consentimentos iniciados nos últimos 30 minutos foram autorizados no banco."
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#consentconversionlow
+
+      - alert: ConsentAuthorisationExpiring
+        expr: sum(increase(ofci_consent_transitions_total{event="AUTHORISATION_EXPIRED"}[1h])) > 5
+        for: 5m
+        labels: { severity: info, team: open-finance }
+        annotations:
+          summary: "{{ $value }} consentimentos expiraram sem autorização na última hora"
+          description: "Usuários abandonaram a tela do banco (janela de 60 minutos)."
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#consentauthorisationexpiring
+
+      - alert: RevocationsAtTransmitterSpike
+        expr: sum by (institution) (increase(ofci_consent_transitions_total{event="REVOKED_AT_TRANSMITTER"}[1h])) > 10
+        for: 5m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "Muitas revogações feitas no app de {{ $labels.institution }}"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#revocationsattransmitterspike
+
+      # O job roda por cron externo a cada 3 h: a janela acompanha o intervalo (no Kotlin eram 15 min).
+      - alert: ConsentSyncFailing
+        expr: sum(increase(ofci_consent_sync_failures_total[3h])) > 0
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "Job de ciclo de vida com falhas nas últimas 3 h"
+          description: "Sem sincronizar, o OFCI não percebe revogações feitas no banco até a próxima leitura do usuário."
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#consentsyncfailing
+
+      - alert: LifecycleCronNotRunning
+        expr: sum(increase(http_server_requests_seconds_count{route="/internal/jobs/sync", status="200"}[7h])) == 0
+        for: 30m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "O cron externo não chama POST /internal/jobs/sync há 7 h"
+          description: "Workflow lifecycle-sync desabilitado (o GitHub desliga crons de repositórios sem atividade por 60 dias), secret errado ou URL mudou."
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#lifecyclecronnotrunning
+
+  - name: ofci-tokens
+    rules:
+      - alert: TokenRefreshRejected
+        expr: sum by (institution) (increase(ofci_token_refreshes_total{outcome="rejected"}[1h])) > 5
+        for: 5m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "{{ $labels.institution }} recusou {{ $value }} renovações de token na última hora"
+          description: "invalid_grant no refresh: consentimento encerrado no banco ou refresh_token reutilizado. Se coincidir com deploy de várias réplicas, confira se o lock distribuído está ativo (DATABASE_URL definida)."
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#tokenrefreshrejected
+
+      - alert: TokenRefreshLockContention
+        expr: histogram_quantile(0.95, sum by (le) (rate(ofci_token_refresh_lock_wait_seconds_bucket[10m]))) > 2
+        for: 10m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "p95 da espera pelo lock de renovação em {{ $value | humanizeDuration }}"
+          description: "Renovações estão demorando (transmissora lenta) ou o pool de locks está pequeno para o número de réplicas."
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#tokenrefreshlockcontention
+
+      - alert: DatabasePoolExhausted
+        expr: sum by (pool) (increase(ofci_db_pool_empty_acquires_total[10m])) > 50
+        for: 5m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "Pool {{ $labels.pool }} do Postgres sem conexão livre com frequência"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#databasepoolexhausted
+
+  - name: ofci-investments
+    rules:
+      - alert: InvestmentConsolidationDegraded
+        expr: |
+          (
+            sum(increase(ofci_investments_consolidations_total{outcome=~"partial|failed"}[30m]))
+            /
+            sum(increase(ofci_investments_consolidations_total{outcome=~"complete|partial|failed"}[30m]))
+          ) > 0.1
+          and sum(increase(ofci_investments_consolidations_total[30m])) >= 10
+        for: 10m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} das carteiras consolidadas saíram incompletas"
+          description: "Alguma instituição não respondeu. Carteira incompleta esconde risco: o alerta de FGC depende de somar todos os bancos."
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#investmentconsolidationdegraded
+
+  - name: ofci-security
+    rules:
+      - alert: CertificateBoundTokenMisuse
+        expr: sum by (bank) (increase(mock_fapi_rejections_total{reason=~"token_cnf_mismatch|refresh_token_cnf_mismatch"}[5m])) > 0
+        labels: { severity: critical, team: security }
+        annotations:
+          summary: "Token usado com certificado diferente em {{ $labels.bank }}"
+          description: "Um token vinculado ao certificado do OFCI (RFC 8705) foi apresentado por outra conexão mTLS. Indício de token vazado."
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#certificateboundtokenmisuse
+
+      - alert: FapiRejectionsHigh
+        expr: sum by (bank, reason) (increase(mock_fapi_rejections_total[10m])) > 20
+        labels: { severity: warning, team: security }
+        annotations:
+          summary: "{{ $value }} requisições recusadas em {{ $labels.bank }} ({{ $labels.reason }})"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#fapirejectionshigh
+
+  - name: ofci-transmitters
+    rules:
+      - alert: TransmitterHighErrorRate
+        expr: |
+          (
+            sum by (institution) (rate(ofci_transmitter_calls_seconds_count{outcome=~"server_error|network_error"}[5m]))
+            /
+            sum by (institution) (rate(ofci_transmitter_calls_seconds_count[5m]))
+          ) > 0.10
+        for: 3m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "Transmissora {{ $labels.institution }} com {{ $value | humanizePercentage }} de falhas"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#transmitterhigherrorrate
+
+      - alert: TransmitterHighLatencyP95
+        expr: histogram_quantile(0.95, sum by (le, institution) (rate(ofci_transmitter_calls_seconds_bucket{outcome="success"}[5m]))) > 2
+        for: 5m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "p95 de {{ $labels.institution }} acima de 2s ({{ $value | humanizeDuration }})"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#transmitterhighlatencyp95
+
+      - alert: DirectoryEmpty
+        expr: max(ofci_directory_institutions) == 0
+        for: 5m
+        labels: { severity: critical, team: open-finance }
+        annotations:
+          summary: "Nenhuma instituição carregada do Diretório"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#directoryempty
+
+  - name: ofci-api
+    rules:
+      # Com escala a zero, o scrape acorda a instância: "down" por mais de 5 min é falha de verdade.
+      - alert: OfciApiDown
+        expr: up{job=~".*ofci.*"} == 0
+        for: 5m
+        labels: { severity: critical, team: open-finance }
+        annotations:
+          summary: "API do OFCI fora do ar ({{ $labels.instance }})"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#ofciapidown
+
+      - alert: OfciApi5xx
+        expr: |
+          sum(rate(http_server_requests_seconds_count{route=~"/api/.*", status=~"5.."}[5m]))
+          / sum(rate(http_server_requests_seconds_count{route=~"/api/.*"}[5m])) > 0.05
+        for: 5m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} das requisições da API com 5xx"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#ofciapi5xx
+
+      - alert: MemoryNearFreeTierLimit
+        expr: max(process_resident_memory_bytes) > 400e6
+        for: 10m
+        labels: { severity: warning, team: open-finance }
+        annotations:
+          summary: "RSS em {{ $value | humanize1024 }}B, perto dos 512 MB do plano gratuito"
+          runbook_url: https://github.com/gharachide/open-finance-investments-go/blob/main/docs/runbook.md#memorynearfreetierlimit
