@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # também as dependências indiretas (golang.org/x/net etc.), que o govulncheck verifica
+    allow:
+      - dependency-type: all
     groups:
       go-modules:
         patterns: ["*"]

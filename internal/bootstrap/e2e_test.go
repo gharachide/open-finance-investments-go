@@ -19,6 +19,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/gharachide/open-finance-investments-go/internal/adapter/ofb"
+	"github.com/gharachide/open-finance-investments-go/internal/app"
 	"github.com/gharachide/open-finance-investments-go/internal/bootstrap"
 	"github.com/gharachide/open-finance-investments-go/internal/config"
 	"github.com/gharachide/open-finance-investments-go/internal/domain/shared"
@@ -666,8 +668,14 @@ func TestConcurrentRefreshAcrossReplicas(t *testing.T) {
 	errs := make([]error, replicas)
 	start := make(chan struct{})
 	done := make(chan struct{})
+	// Todas as réplicas precisam ver o token vencido antes de qualquer renovação. Sem esta barreira, uma
+	// réplica atrasada (mais comum com o lock no Postgres) lia o cofre depois da renovação, saía pelo caminho
+	// rápido sem passar pelo lock e não contava como "reused": 4 em vez de 5, de forma intermitente.
+	var arrived sync.WaitGroup
+	arrived.Add(replicas)
+	lock := gatedLock{inner: env.RefreshLock, arrived: &arrived}
 	for i := 0; i < replicas; i++ {
-		replica := &ofb.ConsentTokens{C: env.Client, Vault: env.Consents.Vault, Lock: env.RefreshLock}
+		replica := &ofb.ConsentTokens{C: env.Client, Vault: env.Consents.Vault, Lock: lock}
 		go func(i int) {
 			defer func() { done <- struct{}{} }()
 			<-start
@@ -692,6 +700,19 @@ func TestConcurrentRefreshAcrossReplicas(t *testing.T) {
 	eq(t, "status", get(t, api+"/api/v1/consents/"+id, user)["status"], any("AUTHORISED"))
 	eq(t, "renovações", refreshes("renewed")-renewed0, 1.0)
 	eq(t, "reaproveitadas", refreshes("reused")-reused0, float64(replicas-1))
+}
+
+// gatedLock segura cada réplica na porta do lock até todas chegarem, para que todas disputem a mesma
+// renovação: exatamente uma renova e as outras reaproveitam o token.
+type gatedLock struct {
+	inner   app.RefreshLock
+	arrived *sync.WaitGroup
+}
+
+func (g gatedLock) WithLock(ctx context.Context, id shared.ConsentID, fn func(ctx context.Context) error) error {
+	g.arrived.Done()
+	g.arrived.Wait()
+	return g.inner.WithLock(ctx, id, fn)
 }
 
 // flagRunAll: a cobertura do contrato só faz sentido quando a suíte inteira roda (sem -run).
