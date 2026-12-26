@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Build multi-stage: binário estático (CGO desligado) numa imagem distroless sem shell, rodando como não-root.
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
